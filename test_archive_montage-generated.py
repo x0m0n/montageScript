@@ -218,6 +218,73 @@ class ArchiveMontageUnitTests(unittest.TestCase):
             self.assertEqual(config.password, "secret")
             self.assertEqual(config.database, "archive")
 
+    def test_connect_mariadb_omits_charset_kwarg_for_mariadb_driver_and_sets_names(self):
+        calls: dict[str, object] = {}
+
+        class FakeCursor:
+            def execute(self, sql, params=()):
+                calls["set_names_sql"] = sql
+                calls["set_names_params"] = params
+
+            def close(self):
+                calls["cursor_closed"] = True
+
+        class FakeConnection:
+            def cursor(self):
+                return FakeCursor()
+
+        class FakeDriver:
+            @staticmethod
+            def connect(**kwargs):
+                calls["connect_kwargs"] = kwargs
+                return FakeConnection()
+
+        config = am.MariaDbConfig(
+            host="db.local",
+            port=3306,
+            user="montage",
+            password="secret",
+            database="archive",
+            charset="utf8mb4",
+        )
+
+        with patch.object(am, "import_mariadb_driver", return_value=("mariadb", FakeDriver, "qmark")):
+            conn = am.connect_mariadb(config)
+
+        self.assertIsInstance(conn, am.MariaDbConnection)
+        self.assertNotIn("charset", calls["connect_kwargs"])
+        self.assertEqual(calls["set_names_sql"], "SET NAMES utf8mb4")
+        self.assertTrue(calls["cursor_closed"])
+
+    def test_connect_mariadb_passes_charset_kwarg_for_pymysql_driver(self):
+        calls: dict[str, object] = {}
+
+        class FakeCursor:
+            def execute(self, sql, params=()):
+                calls["set_names_sql"] = sql
+
+            def close(self):
+                pass
+
+        class FakeConnection:
+            def cursor(self):
+                return FakeCursor()
+
+        class FakeDriver:
+            @staticmethod
+            def connect(**kwargs):
+                calls["connect_kwargs"] = kwargs
+                return FakeConnection()
+
+        config = am.MariaDbConfig("db.local", 3306, "montage", "secret", "archive")
+
+        with patch.object(am, "import_mariadb_driver", return_value=("pymysql", FakeDriver, "format")):
+            am.connect_mariadb(config)
+
+        self.assertEqual(calls["connect_kwargs"]["charset"], "utf8mb4")
+        self.assertEqual(calls["connect_kwargs"]["autocommit"], False)
+        self.assertEqual(calls["set_names_sql"], "SET NAMES utf8mb4")
+
     def test_init_db_creates_expected_tables(self):
         with closing(sqlite3.connect(":memory:")) as conn:
             am.init_db(conn)

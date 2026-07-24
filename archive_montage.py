@@ -24,6 +24,7 @@ import math
 import mimetypes
 import os
 import platform
+import re
 import shutil
 import socket
 import sqlite3
@@ -429,16 +430,37 @@ def import_mariadb_driver():
                 ) from pymysql_error
 
 
+def validate_mariadb_charset(charset: str) -> str:
+    normalized = (charset or "utf8mb4").strip()
+    if not normalized:
+        return "utf8mb4"
+    if not re.fullmatch(r"[A-Za-z0-9_]+", normalized):
+        raise ValueError("MariaDB charset must contain only letters, numbers, and underscores.")
+    return normalized
+
+
+def configure_mariadb_connection_charset(connection: object, charset: str) -> None:
+    cursor = connection.cursor()
+    try:
+        cursor.execute(f"SET NAMES {validate_mariadb_charset(charset)}")
+    finally:
+        close = getattr(cursor, "close", None)
+        if callable(close):
+            close()
+
+
 def connect_mariadb(config: MariaDbConfig) -> MariaDbConnection:
     driver_name, driver, paramstyle = import_mariadb_driver()
+    charset = validate_mariadb_charset(config.charset)
     kwargs: dict[str, object] = {
         "host": config.host,
         "port": config.port,
         "user": config.user,
         "password": config.password,
         "database": config.database,
-        "charset": config.charset,
     }
+    if driver_name in {"mysql.connector", "pymysql"}:
+        kwargs["charset"] = charset
     if config.ssl_ca:
         kwargs["ssl_ca"] = config.ssl_ca
     if driver_name == "mysql.connector":
@@ -449,6 +471,7 @@ def connect_mariadb(config: MariaDbConfig) -> MariaDbConnection:
         kwargs["autocommit"] = False
 
     connection = driver.connect(**kwargs)
+    configure_mariadb_connection_charset(connection, charset)
     description = f"MariaDB ({driver_name}) {config.user}@{config.host}:{config.port}/{config.database}"
     return MariaDbConnection(connection, driver_name, paramstyle, description)
 
