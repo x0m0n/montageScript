@@ -82,6 +82,14 @@ python migrate_sqlite_2_mariadb.py "/path/to/archive_inventory.sqlite"
 
 The migration script does not fall back to SQLite. It exits with an error if `.env` is missing, incomplete, no supported MariaDB connector is installed, or the MariaDB connection cannot be established.
 
+To test only the MariaDB connection with maximum diagnostic output:
+
+```bash
+python migrate_sqlite_2_mariadb.py --test-db-connection
+```
+
+You can also pair it with `--env-file` to diagnose a specific config file.
+
 The migration checks for existing destination rows, inserts or updates data, verifies the migrated rows against the SQLite source, and then renames the source SQLite file with a `safe-to-delete` marker. Add `--keep-source` to skip the rename.
 
 ## Useful modes

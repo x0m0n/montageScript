@@ -13,6 +13,7 @@ import argparse
 import hashlib
 import json
 import os
+import platform
 import shutil
 import sqlite3
 import sys
@@ -22,6 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Optional, Sequence
 from urllib.parse import quote
+from importlib import import_module
 
 import archive_montage as am
 
@@ -782,26 +784,138 @@ def rename_source_files(sqlite_file: Path) -> list[tuple[Path, Path]]:
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Migrate archive_montage SQLite metadata into MariaDB.")
-    parser.add_argument("sqlite_file", type=Path, help="Source SQLite database file to migrate.")
+    parser.add_argument("sqlite_file", nargs="?", type=Path, help="Source SQLite database file to migrate.")
     parser.add_argument("--env-file", type=Path, help="Path to .env containing MariaDB settings. Default: current/root/script .env lookup.")
     parser.add_argument("--batch-size", type=int, default=1000, help="Commit every N migrated rows. Default: 1000.")
     parser.add_argument("--dry-run", action="store_true", help="Check source/destination and report intended inserts/updates without writing.")
     parser.add_argument("--keep-source", action="store_true", help="Do not rename the source SQLite file after a successful migration.")
+    parser.add_argument("--test-db-connection", action="store_true", help="Test the MariaDB .env connection only, with maximum diagnostic verbosity. sqlite_file is optional in this mode.")
     parser.add_argument("--max-error-examples", type=int, default=20, help="Maximum consistency mismatch examples to keep per table. Default: 20.")
     return parser.parse_args(argv)
 
 
-def connect_destination(sqlite_file: Path, env_file: Optional[Path]) -> am.MariaDbConnection:
-    config, found_env, reason = am.mariadb_config_from_env(sqlite_file.parent, env_file)
+def masked_value(value: str) -> str:
+    if not value:
+        return ""
+    if len(value) <= 2:
+        return "*" * len(value)
+    return value[0] + "*" * (len(value) - 2) + value[-1]
+
+
+def import_candidate_status() -> list[tuple[str, bool, str]]:
+    candidates = [
+        ("mariadb", "mariadb"),
+        ("mysql.connector", "mysql.connector"),
+        ("pymysql", "pymysql"),
+    ]
+    statuses: list[tuple[str, bool, str]] = []
+    for label, module_name in candidates:
+        try:
+            module = import_module(module_name)
+            version = getattr(module, "__version__", None) or getattr(module, "version", None) or "version unknown"
+            statuses.append((label, True, str(version)))
+        except Exception as exc:
+            statuses.append((label, False, repr(exc)))
+    return statuses
+
+
+def mariadb_config_for_root(root: Path, env_file: Optional[Path]) -> tuple[am.MariaDbConfig, Optional[Path]]:
+    config, found_env, reason = am.mariadb_config_from_env(root, env_file)
     if config is None:
         source = f" in {found_env}" if found_env else ""
         raise RuntimeError(f"MariaDB configuration is unusable{source}: {reason}")
+    return config, found_env
+
+
+def connect_destination(sqlite_file: Path, env_file: Optional[Path]) -> am.MariaDbConnection:
+    config, _found_env = mariadb_config_for_root(sqlite_file.parent, env_file)
     conn = am.connect_mariadb(config)
     print(f"Destination: {conn.description}", flush=True)
     return conn
 
 
+def fetch_single_value(conn: am.MariaDbConnection, sql: str) -> object:
+    row = am.db_execute(conn, sql).fetchone()
+    if row is None:
+        return None
+    return row[0]
+
+
+def print_connection_diagnostics(root: Path, env_file: Optional[Path]) -> int:
+    print("MariaDB connection diagnostic")
+    print(f"Diagnostic verbosity: maximum")
+    print(f"Python: {sys.version.replace(os.linesep, ' ')}")
+    print(f"Platform: {platform.platform()}")
+    print(f"Root for .env lookup: {root}")
+    print("Env lookup candidates:")
+    for candidate in am.dotenv_candidates(root, env_file):
+        exists = "exists" if am.path_is_file(candidate) else "missing"
+        print(f"  {candidate}: {exists}")
+
+    config, found_env, reason = am.mariadb_config_from_env(root, env_file)
+    print(f".env: {found_env if found_env else '(not found)'}")
+    if config is None:
+        print(f"Configuration status: unusable ({reason})")
+        print("Connector candidates:")
+        for label, available, detail in import_candidate_status():
+            state = "available" if available else "unavailable"
+            print(f"  {label}: {state} ({detail})")
+        raise RuntimeError(f"MariaDB configuration is unusable: {reason}")
+
+    print("Configuration status: usable")
+    print("Configured connection:")
+    print(f"  host: {config.host}")
+    print(f"  port: {config.port}")
+    print(f"  user: {config.user}")
+    print(f"  password: {masked_value(config.password)}")
+    print(f"  database: {config.database}")
+    print(f"  charset: {am.validate_mariadb_charset(config.charset)}")
+    print(f"  connect_timeout: {config.connect_timeout}")
+    print(f"  ssl_ca: {config.ssl_ca if config.ssl_ca else '(not set)'}")
+
+    print("Connector candidates:")
+    for label, available, detail in import_candidate_status():
+        state = "available" if available else "unavailable"
+        print(f"  {label}: {state} ({detail})")
+
+    conn = am.connect_mariadb(config)
+    try:
+        print(f"Selected driver: {conn.driver_name}")
+        print(f"Paramstyle: {conn.paramstyle}")
+        print(f"Description: {conn.description}")
+        print("Server/session:")
+        diagnostic_queries = [
+            ("version", "SELECT VERSION()"),
+            ("database", "SELECT DATABASE()"),
+            ("user", "SELECT USER()"),
+            ("current_user", "SELECT CURRENT_USER()"),
+            ("character_set_client", "SELECT @@character_set_client"),
+            ("character_set_connection", "SELECT @@character_set_connection"),
+            ("character_set_results", "SELECT @@character_set_results"),
+            ("collation_connection", "SELECT @@collation_connection"),
+            ("sql_mode", "SELECT @@sql_mode"),
+            ("time_zone", "SELECT @@time_zone"),
+        ]
+        for label, sql in diagnostic_queries:
+            try:
+                print(f"  {label}: {fetch_single_value(conn, sql)}")
+            except Exception as exc:
+                print(f"  {label}: unavailable ({exc})")
+        print("Connection test: OK")
+        return 0
+    finally:
+        conn.close()
+
+
 def migrate(args: argparse.Namespace) -> int:
+    if args.test_db_connection:
+        root = am.safe_resolve_path(args.sqlite_file).parent if args.sqlite_file else am.safe_resolve_path(Path.cwd())
+        return print_connection_diagnostics(root, args.env_file)
+
+    if args.sqlite_file is None:
+        print("sqlite_file is required unless --test-db-connection is used.", file=sys.stderr)
+        return 2
+
     sqlite_file = am.safe_resolve_path(args.sqlite_file)
     if not am.path_is_file(sqlite_file):
         print(f"SQLite source is not a file: {sqlite_file}", file=sys.stderr)
