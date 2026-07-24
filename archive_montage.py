@@ -6,9 +6,9 @@ Cross-platform archival scanner and montage generator.
 
 Primary goals:
   - Walk directories with Unicode-safe Python pathlib/os APIs.
-  - Record portable archival file properties to SQLite.
+  - Record portable archival file properties to SQLite, or MariaDB from .env.
   - Capture technical media metadata using ffprobe and ImageMagick when available.
-  - Generate video contact sheets with ffmpeg.
+  - Generate video contact sheets from ffmpeg frames with ImageMagick montage.
   - Generate image contact sheets with ImageMagick magick montage.
 
 Works on Windows, Linux, and macOS with Python 3.9+.
@@ -20,6 +20,7 @@ import argparse
 import getpass
 import hashlib
 import json
+import math
 import mimetypes
 import os
 import platform
@@ -38,7 +39,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Optional, Sequence
 
-SCANNER_VERSION = "2026.06.12-3"
+SCANNER_VERSION = "2026.07.23-1"
 
 VIDEO_EXTENSIONS = {
     ".mp4", ".m4v", ".mov", ".mkv", ".avi", ".wmv", ".webm", ".flv",
@@ -51,7 +52,7 @@ IMAGE_EXTENSIONS = {
 }
 
 DEFAULT_EXCLUDE_NAMES = {
-    "thumbs.db", ".ds_store",
+    "thumbs.db", ".ds_store", ".env", ".env.local",
 }
 
 DEFAULT_EXCLUDE_EXTENSIONS = {
@@ -229,6 +230,251 @@ def run_native(
 
 def command_available(name: str) -> bool:
     return shutil.which(name) is not None
+
+
+class MariaDbConnection:
+    """Small DB-API adapter that lets the scanner use qmark placeholders."""
+
+    backend = "mariadb"
+
+    def __init__(self, connection: object, driver_name: str, paramstyle: str, description: str):
+        self.connection = connection
+        self.driver_name = driver_name
+        self.paramstyle = paramstyle
+        self.description = description
+
+    def execute(self, sql: str, params: Optional[Sequence[object]] = None):
+        cursor = self.connection.cursor()
+        bound_sql = sql
+        if self.paramstyle == "format":
+            bound_sql = sql.replace("?", "%s")
+        cursor.execute(bound_sql, tuple(params or ()))
+        return cursor
+
+    def commit(self) -> None:
+        self.connection.commit()
+
+    def close(self) -> None:
+        self.connection.close()
+
+
+@dataclass(frozen=True)
+class MariaDbConfig:
+    host: str
+    port: int
+    user: str
+    password: str
+    database: str
+    charset: str = "utf8mb4"
+    connect_timeout: int = 10
+    ssl_ca: Optional[str] = None
+
+
+def db_backend(conn) -> str:
+    return getattr(conn, "backend", "sqlite")
+
+
+def db_execute(conn, sql: str, params: Optional[Sequence[object]] = None):
+    if isinstance(conn, MariaDbConnection):
+        return conn.execute(sql, params)
+    if params is None:
+        return conn.execute(sql)
+    return conn.execute(sql, params)
+
+
+def db_commit(conn) -> None:
+    conn.commit()
+
+
+def db_last_insert_id(conn, cursor) -> int:
+    cursor_id = getattr(cursor, "lastrowid", None)
+    if cursor_id:
+        return int(cursor_id)
+    if db_backend(conn) == "mariadb":
+        row = db_execute(conn, "SELECT LAST_INSERT_ID()").fetchone()
+    else:
+        row = db_execute(conn, "SELECT last_insert_rowid()").fetchone()
+    return int(row[0])
+
+
+def db_insert_row(conn, table: str, values: dict[str, object]) -> int:
+    cols = list(values.keys())
+    placeholders = ",".join("?" for _ in cols)
+    cursor = db_execute(
+        conn,
+        f"INSERT INTO {table} ({','.join(cols)}) VALUES ({placeholders})",
+        tuple(values[col] for col in cols),
+    )
+    return db_last_insert_id(conn, cursor)
+
+
+def load_dotenv_file(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except OSError:
+        return values
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.lower().startswith("export "):
+            stripped = stripped[7:].strip()
+        if "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if not key:
+            continue
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1]
+        values[key] = value
+    return values
+
+
+def dotenv_candidates(root: Path, env_file: Optional[Path]) -> list[Path]:
+    if env_file is not None:
+        return [safe_resolve_path(env_file)]
+
+    candidates = [
+        safe_resolve_path(Path.cwd() / ".env"),
+        safe_resolve_path(root / ".env"),
+        safe_resolve_path(Path(__file__).resolve().parent / ".env"),
+    ]
+    result: list[Path] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        comparable = comparable_path_text(candidate)
+        if comparable not in seen:
+            result.append(candidate)
+            seen.add(comparable)
+    return result
+
+
+def load_first_dotenv(root: Path, env_file: Optional[Path]) -> tuple[Optional[Path], dict[str, str]]:
+    for candidate in dotenv_candidates(root, env_file):
+        if path_is_file(candidate):
+            values = load_dotenv_file(candidate)
+            if values:
+                return candidate, values
+    return None, {}
+
+
+def env_first(values: dict[str, str], names: Sequence[str]) -> Optional[str]:
+    for name in names:
+        value = values.get(name)
+        if value not in (None, ""):
+            return value
+    return None
+
+
+def mariadb_config_from_env(root: Path, env_file: Optional[Path]) -> tuple[Optional[MariaDbConfig], Optional[Path], str]:
+    env_path, values = load_first_dotenv(root, env_file)
+    if env_path is None:
+        return None, None, "no .env file found"
+
+    backend = (env_first(values, ("MONTAGE_DB_BACKEND", "DB_BACKEND", "DB_DRIVER", "DATABASE_DRIVER")) or "").lower()
+    if backend in {"sqlite", "sqlite3"}:
+        return None, env_path, "configured for SQLite"
+    if backend and backend not in {"mariadb", "mysql"}:
+        return None, env_path, f"unsupported database backend {backend!r}"
+
+    host = env_first(values, ("MARIADB_HOST", "MYSQL_HOST", "DB_HOST", "DATABASE_HOST"))
+    user = env_first(values, ("MARIADB_USER", "MYSQL_USER", "DB_USER", "DATABASE_USER"))
+    database = env_first(values, ("MARIADB_DATABASE", "MYSQL_DATABASE", "DB_DATABASE", "DB_NAME", "DATABASE_NAME"))
+    password = env_first(values, ("MARIADB_PASSWORD", "MYSQL_PASSWORD", "DB_PASSWORD", "DATABASE_PASSWORD")) or ""
+
+    if not backend and host is None and user is None and database is None:
+        return None, env_path, "no MariaDB settings found"
+
+    missing = [
+        name
+        for name, value in (("host", host), ("user", user), ("database", database))
+        if not value
+    ]
+    if missing:
+        return None, env_path, "missing MariaDB " + ", ".join(missing)
+
+    port_text = env_first(values, ("MARIADB_PORT", "MYSQL_PORT", "DB_PORT", "DATABASE_PORT")) or "3306"
+    timeout_text = env_first(values, ("MARIADB_CONNECT_TIMEOUT", "MYSQL_CONNECT_TIMEOUT", "DB_CONNECT_TIMEOUT")) or "10"
+    try:
+        port = int(port_text)
+        connect_timeout = int(timeout_text)
+    except ValueError:
+        return None, env_path, "MariaDB port/connect timeout must be integers"
+
+    charset = env_first(values, ("MARIADB_CHARSET", "MYSQL_CHARSET", "DB_CHARSET")) or "utf8mb4"
+    ssl_ca = env_first(values, ("MARIADB_SSL_CA", "MYSQL_SSL_CA", "DB_SSL_CA"))
+    return MariaDbConfig(host, port, user or "", password, database or "", charset, connect_timeout, ssl_ca), env_path, ""
+
+
+def import_mariadb_driver():
+    try:
+        import mariadb  # type: ignore
+        return "mariadb", mariadb, "qmark"
+    except ImportError as mariadb_error:
+        try:
+            import mysql.connector  # type: ignore
+            return "mysql.connector", mysql.connector, "format"
+        except ImportError:
+            try:
+                import pymysql  # type: ignore
+                return "pymysql", pymysql, "format"
+            except ImportError as pymysql_error:
+                raise RuntimeError(
+                    "MariaDB settings were found, but no supported Python connector is installed "
+                    "(tried mariadb, mysql-connector-python, and PyMySQL)."
+                ) from pymysql_error
+
+
+def connect_mariadb(config: MariaDbConfig) -> MariaDbConnection:
+    driver_name, driver, paramstyle = import_mariadb_driver()
+    kwargs: dict[str, object] = {
+        "host": config.host,
+        "port": config.port,
+        "user": config.user,
+        "password": config.password,
+        "database": config.database,
+        "charset": config.charset,
+    }
+    if config.ssl_ca:
+        kwargs["ssl_ca"] = config.ssl_ca
+    if driver_name == "mysql.connector":
+        kwargs["connection_timeout"] = config.connect_timeout
+    else:
+        kwargs["connect_timeout"] = config.connect_timeout
+    if driver_name == "pymysql":
+        kwargs["autocommit"] = False
+
+    connection = driver.connect(**kwargs)
+    description = f"MariaDB ({driver_name}) {config.user}@{config.host}:{config.port}/{config.database}"
+    return MariaDbConnection(connection, driver_name, paramstyle, description)
+
+
+def open_metadata_database(root: Path, sqlite_db: Path, env_file: Optional[Path], backend: str):
+    selected_backend = backend.lower()
+    if selected_backend not in {"auto", "sqlite", "mariadb"}:
+        raise ValueError("--database-backend must be auto, sqlite, or mariadb")
+
+    if selected_backend != "sqlite":
+        config, env_path, reason = mariadb_config_from_env(root, env_file)
+        if config is not None:
+            try:
+                conn = connect_mariadb(config)
+                print(f"Metadata DB: {conn.description}", flush=True)
+                return conn
+            except Exception as exc:
+                source = f" from {env_path}" if env_path else ""
+                print(f"MariaDB unavailable{source}: {exc}. Falling back to SQLite.", file=sys.stderr, flush=True)
+        elif selected_backend == "mariadb":
+            source = f" in {env_path}" if env_path else ""
+            print(f"MariaDB configuration unusable{source}: {reason}. Falling back to SQLite.", file=sys.stderr, flush=True)
+
+    ensure_dir(sqlite_db.parent)
+    print(f"Metadata DB: SQLite {sqlite_db}", flush=True)
+    return sqlite3.connect(native_path(sqlite_db))
 
 
 def file_birth_time(st: os.stat_result) -> tuple[Optional[float], bool]:
@@ -467,6 +713,133 @@ def init_db(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def init_mariadb_db(conn: MariaDbConnection) -> None:
+    table_options = "ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+    statements = [
+        f"""
+        CREATE TABLE IF NOT EXISTS scans (
+            id VARCHAR(64) PRIMARY KEY,
+            scan_started_utc VARCHAR(64) NOT NULL,
+            scan_finished_utc VARCHAR(64),
+            root_path LONGTEXT NOT NULL,
+            scanner_version VARCHAR(64) NOT NULL,
+            hostname TEXT,
+            username TEXT,
+            platform TEXT,
+            python_version TEXT,
+            ffmpeg_available TINYINT,
+            ffprobe_available TINYINT,
+            magick_available TINYINT
+        ) {table_options}
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS files (
+            id BIGINT PRIMARY KEY AUTO_INCREMENT,
+            scan_id VARCHAR(64) NOT NULL,
+            full_path LONGTEXT NOT NULL,
+            relative_path LONGTEXT,
+            parent_path LONGTEXT,
+            name TEXT NOT NULL,
+            stem TEXT,
+            extension VARCHAR(64),
+            casefold_path LONGTEXT,
+            size_bytes BIGINT,
+            is_file TINYINT,
+            is_dir TINYINT,
+            is_symlink TINYINT,
+            link_target LONGTEXT,
+            device_id BIGINT,
+            inode BIGINT,
+            mode_text VARCHAR(32),
+            mode_octal VARCHAR(32),
+            readonly TINYINT,
+            owner_name TEXT,
+            group_name TEXT,
+            uid BIGINT,
+            gid BIGINT,
+            created_time_utc VARCHAR(64),
+            birth_time_available TINYINT,
+            modified_time_utc VARCHAR(64),
+            accessed_time_utc VARCHAR(64),
+            metadata_changed_time_utc VARCHAR(64),
+            ctime_raw_utc VARCHAR(64),
+            mime_guess TEXT,
+            sha256 VARCHAR(64),
+            blake2b VARCHAR(128),
+            scan_time_utc VARCHAR(64) NOT NULL,
+            stat_json LONGTEXT,
+            error LONGTEXT,
+            FOREIGN KEY(scan_id) REFERENCES scans(id)
+        ) {table_options}
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS media_metadata (
+            file_id BIGINT PRIMARY KEY,
+            duration_seconds DOUBLE,
+            bit_rate BIGINT,
+            format_name TEXT,
+            video_codec TEXT,
+            audio_codec TEXT,
+            width INT,
+            height INT,
+            frame_rate TEXT,
+            stream_count INT,
+            ffprobe_json LONGTEXT,
+            magick_identify_json LONGTEXT,
+            FOREIGN KEY(file_id) REFERENCES files(id) ON DELETE CASCADE
+        ) {table_options}
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS generated_artifacts (
+            id BIGINT PRIMARY KEY AUTO_INCREMENT,
+            scan_id VARCHAR(64) NOT NULL,
+            source_file_id BIGINT,
+            artifact_type VARCHAR(128) NOT NULL,
+            artifact_path LONGTEXT NOT NULL,
+            command LONGTEXT,
+            exit_code INT,
+            stdout LONGTEXT,
+            stderr LONGTEXT,
+            created_time_utc VARCHAR(64) NOT NULL,
+            FOREIGN KEY(scan_id) REFERENCES scans(id),
+            FOREIGN KEY(source_file_id) REFERENCES files(id)
+        ) {table_options}
+        """,
+    ]
+    for statement in statements:
+        db_execute(conn, statement)
+
+    index_statements = [
+        ("files", "idx_files_scan_path_prefix", "CREATE INDEX idx_files_scan_path_prefix ON files(scan_id, full_path(512))"),
+        ("files", "idx_files_sha256", "CREATE INDEX idx_files_sha256 ON files(sha256)"),
+        ("files", "idx_files_extension", "CREATE INDEX idx_files_extension ON files(extension)"),
+        ("files", "idx_files_relative_path_prefix", "CREATE INDEX idx_files_relative_path_prefix ON files(relative_path(512))"),
+        ("generated_artifacts", "idx_generated_artifacts_scan_id", "CREATE INDEX idx_generated_artifacts_scan_id ON generated_artifacts(scan_id)"),
+    ]
+    for table_name, index_name, statement in index_statements:
+        exists = db_execute(
+            conn,
+            """
+            SELECT COUNT(*)
+            FROM information_schema.statistics
+            WHERE table_schema = DATABASE()
+              AND table_name = ?
+              AND index_name = ?
+            """,
+            (table_name, index_name),
+        ).fetchone()[0]
+        if not exists:
+            db_execute(conn, statement)
+    db_commit(conn)
+
+
+def init_database(conn) -> None:
+    if db_backend(conn) == "mariadb":
+        init_mariadb_db(conn)
+    else:
+        init_db(conn)
+
+
 @dataclass
 class Options:
     root: Path
@@ -485,6 +858,7 @@ class Options:
     video_fps: str
     video_scale_width: int
     video_tile: str
+    minimum_step_seconds: float
     image_tile: str
     image_geometry: str
     image_page_size: int
@@ -554,7 +928,7 @@ def iter_paths(root: Path, recursive: bool) -> Iterable[Path]:
     yield from walk(root)
 
 
-def insert_file_record(conn: sqlite3.Connection, scan_id: str, root: Path, path: Path, options: Options) -> int:
+def insert_file_record(conn, scan_id: str, root: Path, path: Path, options: Options) -> int:
     scan_time = utc_now_iso()
     try:
         st = path_lstat(path)
@@ -576,7 +950,8 @@ def insert_file_record(conn: sqlite3.Connection, scan_id: str, root: Path, path:
             #print(size_bytes)
             modified_time_utc = iso_from_timestamp(st.st_mtime)
             #print(modified_time_utc)
-            existing = conn.execute(
+            existing = db_execute(
+                conn,
                 """
                 SELECT id
                 FROM files
@@ -585,7 +960,7 @@ def insert_file_record(conn: sqlite3.Connection, scan_id: str, root: Path, path:
                 LIMIT 1
             """,(size_bytes, modified_time_utc,)).fetchone()
             #print(existing)
-            if (existing):
+            if existing:
                 print(
                     f"Skipping duplicate size_byte and modified_time_utc: {path} "
                     f"(matches {existing[0]})",
@@ -594,7 +969,8 @@ def insert_file_record(conn: sqlite3.Connection, scan_id: str, root: Path, path:
                 return 0  # special value indicating skipped
             else:
                 sha256 = sha256_file(path)
-                existing = conn.execute(
+                existing = db_execute(
+                    conn,
                     """
                     SELECT id, full_path
                     FROM files
@@ -694,16 +1070,10 @@ def insert_file_record(conn: sqlite3.Connection, scan_id: str, root: Path, path:
             "error": repr(exc),
         }
 
-    cols = list(values.keys())
-    placeholders = ",".join([":" + c for c in cols])
-    conn.execute(
-        f"INSERT INTO files ({','.join(cols)}) VALUES ({placeholders})",
-        values,
-    )
-    return int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+    return db_insert_row(conn, "files", values)
 
 
-def insert_media_metadata(conn: sqlite3.Connection, file_id: int, path: Path, options: Options) -> None:
+def insert_media_metadata(conn, file_id: int, path: Path, options: Options) -> None:
     ext = path.suffix.lower()
     probe = None
     identify = None
@@ -716,9 +1086,11 @@ def insert_media_metadata(conn: sqlite3.Connection, file_id: int, path: Path, op
         return
 
     summary = extract_media_summary(probe)
-    conn.execute(
-        """
-        INSERT OR REPLACE INTO media_metadata (
+    verb = "REPLACE INTO" if db_backend(conn) == "mariadb" else "INSERT OR REPLACE INTO"
+    db_execute(
+        conn,
+        f"""
+        {verb} media_metadata (
             file_id, duration_seconds, bit_rate, format_name, video_codec, audio_codec,
             width, height, frame_rate, stream_count, ffprobe_json, magick_identify_json
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -760,6 +1132,43 @@ def parse_tile_dimensions(tile: str) -> tuple[int, int]:
     return columns, rows
 
 
+def parse_video_tile_dimensions(tile: str) -> tuple[int, int, int]:
+    normalized = tile.lower().replace("*", "x")
+    parts = normalized.split("x")
+    if len(parts) not in (2, 3):
+        raise ValueError(f"Video tile must be formatted as COLUMNSxROWS or COLUMNSxROWSxPAGES, got: {tile!r}")
+    try:
+        columns = int(parts[0])
+        rows = int(parts[1])
+        pages = int(parts[2]) if len(parts) == 3 else 1
+    except ValueError as exc:
+        raise ValueError(f"Video tile must contain integer dimensions, got: {tile!r}") from exc
+    if columns < 1 or rows < 1 or pages < 1:
+        raise ValueError(f"Video tile dimensions must be positive, got: {tile!r}")
+    return columns, rows, pages
+
+
+def video_tile_text(columns: int, rows: int, pages: int) -> str:
+    return f"{columns}x{rows}x{pages}"
+
+
+def video_sheet_output_files(out_file: Path, sheet_count: int) -> list[Path]:
+    sheet_count = max(1, sheet_count)
+    if sheet_count == 1:
+        return [out_file]
+    suffix = out_file.suffix
+    stem = out_file.name[:-len(suffix)] if suffix else out_file.name
+    return [out_file.with_name(f"{stem}.page-{page:03d}{suffix}") for page in range(1, sheet_count + 1)]
+
+
+def video_sheet_artifact_path(out_file: Path, sheet_count: int) -> str:
+    if sheet_count <= 1:
+        return path_text(out_file)
+    suffix = out_file.suffix
+    stem = out_file.name[:-len(suffix)] if suffix else out_file.name
+    return path_text(out_file.with_name(f"{stem}.page-%03d{suffix}"))
+
+
 def probe_video_duration_seconds(video: Path, options: Options) -> Optional[float]:
     if options.no_ffprobe or not command_available(options.ffprobe):
         return None
@@ -770,8 +1179,9 @@ def probe_video_duration_seconds(video: Path, options: Options) -> Optional[floa
     return None
 
 
-def video_duration_seconds(conn: sqlite3.Connection, source_file_id: int, video: Path, options: Options) -> Optional[float]:
-    row = conn.execute(
+def video_duration_seconds(conn, source_file_id: int, video: Path, options: Options) -> Optional[float]:
+    row = db_execute(
+        conn,
         "SELECT duration_seconds FROM media_metadata WHERE file_id=?",
         (source_file_id,),
     ).fetchone()
@@ -786,9 +1196,19 @@ def video_duration_seconds(conn: sqlite3.Connection, source_file_id: int, video:
     return probe_video_duration_seconds(video, options)
 
 
-def video_montage_timestamps(duration_seconds: float, thumbnail_count: int) -> tuple[list[float], float]:
-    step_seconds = max(0.000001, round(duration_seconds / thumbnail_count, 6))
+def video_montage_timestamps(
+    duration_seconds: float,
+    thumbnail_count: int,
+    minimum_step_seconds: float = 0.0,
+) -> tuple[list[float], float]:
+    if thumbnail_count < 1:
+        raise ValueError("Thumbnail count must be positive.")
+    natural_step = max(0.000001, round(duration_seconds / thumbnail_count, 6))
+    minimum_step = max(0.0, round(float(minimum_step_seconds), 6))
+    step_seconds = max(natural_step, minimum_step)
     max_timestamp = max(0.0, duration_seconds - 0.000001)
+    if minimum_step > 0 and natural_step < minimum_step:
+        thumbnail_count = min(thumbnail_count, max(1, int(math.floor(max_timestamp / step_seconds)) + 1))
     timestamps = [min(round(i * step_seconds, 6), max_timestamp) for i in range(thumbnail_count)]
     return timestamps, step_seconds
 
@@ -933,11 +1353,36 @@ def build_magick_video_sheet_args(
     return args
 
 
-def generate_video_sheet_with_magick_fallback(
+def video_sheet_command_record(
+    commands: Sequence[Sequence[str]],
+    output_files: Sequence[Path],
+    columns: int,
+    rows: int,
+    pages: int,
+    step_seconds: float,
+    requested_frames: int,
+    actual_frames: int,
+    minimum_step_seconds: float,
+) -> dict[str, object]:
+    return {
+        "method": "ffmpeg-thumbnails-magick-montage",
+        "video_tile": video_tile_text(columns, rows, pages),
+        "page_tile": f"{columns}x{rows}",
+        "requested_frames": requested_frames,
+        "actual_frames": actual_frames,
+        "step_seconds": step_seconds,
+        "minimum_step_seconds": minimum_step_seconds,
+        "output_files": [path_text(path) for path in output_files],
+        "commands": [list(command) for command in commands],
+    }
+
+
+def generate_video_sheet_with_magick(
     video: Path,
-    out_file: Path,
+    out_files: Sequence[Path],
     thumbnail_width: int,
-    tile: str,
+    page_tile: str,
+    page_capacity: int,
     timestamps: Sequence[float],
     options: Options,
     progress: Optional[ProgressCallback] = None,
@@ -953,11 +1398,11 @@ def generate_video_sheet_with_magick_fallback(
             overlay_timestamp = attempt == 0
             if progress is not None:
                 suffix = " with timestamp overlay" if overlay_timestamp else " without timestamp overlay"
-                progress(f"Fallback: extracting {len(timestamps)} thumbnails{suffix}")
+                progress(f"Extracting {len(timestamps)} thumbnails{suffix}")
             failed = False
             for index, (thumb_file, timestamp) in enumerate(zip(thumb_files, timestamps), start=1):
                 if progress is not None:
-                    progress(f"Fallback thumbnail {index}/{len(timestamps)} at {format_ffmpeg_timestamp(timestamp)}\r")
+                    progress(f"Thumbnail {index}/{len(timestamps)} at {format_ffmpeg_timestamp(timestamp)}\r")
                 thumb_args = build_ffmpeg_thumbnail_args(video, thumb_file, thumbnail_width, timestamp, overlay_timestamp)
                 commands.append([options.ffmpeg, *thumb_args])
                 result = run_native_result(options.ffmpeg, thumb_args, timeout=options.timeout)
@@ -970,29 +1415,63 @@ def generate_video_sheet_with_magick_fallback(
             return result, commands
 
         if progress is not None:
-            progress("Fallback: assembling sheet with ImageMagick")
-        magick_args = build_magick_video_sheet_args(
-            thumb_files,
-            timestamps,
-            tile,
-            out_file,
-            labels_needed=not overlay_timestamp,
-        )
-        commands.append([options.magick, *magick_args])
-        result = run_native_result(options.magick, magick_args, timeout=options.timeout)
+            progress("Assembling sheet with ImageMagick")
+        page_capacity = max(1, page_capacity)
+        for page_index, page_out_file in enumerate(out_files):
+            start = page_index * page_capacity
+            end = start + page_capacity
+            page_thumb_files = thumb_files[start:end]
+            page_timestamps = timestamps[start:end]
+            if not page_thumb_files:
+                continue
+            ensure_dir(page_out_file.parent)
+            magick_args = build_magick_video_sheet_args(
+                page_thumb_files,
+                page_timestamps,
+                page_tile,
+                page_out_file,
+                labels_needed=not overlay_timestamp,
+            )
+            commands.append([options.magick, *magick_args])
+            result = run_native_result(options.magick, magick_args, timeout=options.timeout)
+            if result.returncode != 0:
+                break
         return result, commands
 
 
+def generate_video_sheet_with_magick_fallback(
+    video: Path,
+    out_file: Path,
+    thumbnail_width: int,
+    tile: str,
+    timestamps: Sequence[float],
+    options: Options,
+    progress: Optional[ProgressCallback] = None,
+) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+    return generate_video_sheet_with_magick(
+        video,
+        [out_file],
+        thumbnail_width,
+        tile,
+        len(timestamps),
+        timestamps,
+        options,
+        progress,
+    )
+
+
 def insert_generated_artifact(
-    conn: sqlite3.Connection,
+    conn,
     scan_id: str,
     source_file_id: Optional[int],
     artifact_type: str,
-    artifact_path: Path,
+    artifact_path: Path | str,
     command,
     result: subprocess.CompletedProcess[str],
 ) -> None:
-    conn.execute(
+    artifact_path_text = path_text(artifact_path) if isinstance(artifact_path, Path) else artifact_path
+    db_execute(
+        conn,
         """
         INSERT INTO generated_artifacts
         (scan_id, source_file_id, artifact_type, artifact_path, command, exit_code, stdout, stderr, created_time_utc)
@@ -1002,7 +1481,7 @@ def insert_generated_artifact(
             scan_id,
             source_file_id,
             artifact_type,
-            path_text(artifact_path),
+            artifact_path_text,
             json.dumps(command, ensure_ascii=False),
             result.returncode,
             result.stdout,
@@ -1025,6 +1504,16 @@ def archive_format_arg(value: str) -> str:
         return normalize_archive_format(value)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def non_negative_float_arg(value: str) -> float:
+    try:
+        result = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Expected a number, got: {value!r}") from exc
+    if result < 0:
+        raise argparse.ArgumentTypeError("Value must be zero or greater.")
+    return result
 
 
 def archive_suffix_for_format(archive_format: str) -> str:
@@ -1171,18 +1660,27 @@ def generate_video_thumbnail_sheet(
             subprocess.CompletedProcess([], 1, "", f"ffmpeg not found: {options.ffmpeg}"),
             [],
         )
+    if not command_available(options.magick):
+        return (
+            subprocess.CompletedProcess([], 1, "", f"magick not found: {options.magick}"),
+            [],
+        )
 
     ensure_dir(out_file.parent)
     try:
-        columns, rows = parse_tile_dimensions(options.video_tile)
+        columns, rows, pages = parse_video_tile_dimensions(options.video_tile)
     except ValueError as exc:
         return subprocess.CompletedProcess([], 2, "", str(exc)), []
 
-    thumbnail_count = columns * rows
+    page_capacity = columns * rows
+    requested_thumbnail_count = page_capacity * pages
     if duration_seconds is None:
         if progress is not None:
             progress("Reading video duration with ffprobe")
-        duration_seconds = float(thumbnail_count) if options.dry_run else probe_video_duration_seconds(video, options)
+        if options.dry_run:
+            duration_seconds = probe_video_duration_seconds(video, options) or float(requested_thumbnail_count)
+        else:
+            duration_seconds = probe_video_duration_seconds(video, options)
     if duration_seconds is None:
         return (
             subprocess.CompletedProcess(
@@ -1194,51 +1692,75 @@ def generate_video_thumbnail_sheet(
             [],
         )
 
-    timestamps, step_seconds = video_montage_timestamps(duration_seconds, thumbnail_count)
+    timestamps, step_seconds = video_montage_timestamps(
+        duration_seconds,
+        requested_thumbnail_count,
+        options.minimum_step_seconds,
+    )
+    actual_pages = max(1, math.ceil(len(timestamps) / page_capacity))
+    out_files = video_sheet_output_files(out_file, actual_pages)
+    page_tile = f"{columns}x{rows}"
     if progress is not None:
         progress(
-            f"Preparing {thumbnail_count} thumbnails "
-            f"({columns}x{rows}, step {step_seconds:.6f}s, width {options.video_scale_width}px)"
+            f"Preparing {len(timestamps)} thumbnails "
+            f"({video_tile_text(columns, rows, pages)}, step {step_seconds:.6f}s, width {options.video_scale_width}px)"
         )
-    args = build_ffmpeg_video_sheet_args(
-        video,
-        out_file,
-        options.video_scale_width,
-        options.video_tile,
-        timestamps,
-    )
+
     if options.dry_run:
+        tmp_dir = Path("archive-montage-video-temp")
+        thumb_files = [tmp_dir / f"thumb-{index + 1:03d}.jpg" for index in range(len(timestamps))]
+        commands: list[list[str]] = [
+            [options.ffmpeg, *build_ffmpeg_thumbnail_args(video, thumb_file, options.video_scale_width, timestamp, True)]
+            for thumb_file, timestamp in zip(thumb_files, timestamps)
+        ]
+        for page_index, page_out_file in enumerate(out_files):
+            start = page_index * page_capacity
+            end = start + page_capacity
+            page_thumb_files = thumb_files[start:end]
+            page_timestamps = timestamps[start:end]
+            if page_thumb_files:
+                commands.append([
+                    options.magick,
+                    *build_magick_video_sheet_args(page_thumb_files, page_timestamps, page_tile, page_out_file, labels_needed=False),
+                ])
+        command = video_sheet_command_record(
+            commands,
+            out_files,
+            columns,
+            rows,
+            pages,
+            step_seconds,
+            requested_thumbnail_count,
+            len(timestamps),
+            options.minimum_step_seconds,
+        )
         if progress is not None:
-            progress("Dry run: built direct FFmpeg sheet command")
-        return subprocess.CompletedProcess([options.ffmpeg, *args], 0, "DRY RUN", ""), [options.ffmpeg, *args]
+            progress("Dry run: built FFmpeg thumbnail plus ImageMagick montage commands")
+        return subprocess.CompletedProcess(command, 0, "DRY RUN", ""), command
 
     if progress is not None:
-        progress("Generating sheet with FFmpeg")
-    result = run_native_result(options.ffmpeg, args, timeout=options.timeout)
-    command: object = [options.ffmpeg, *args]
-    if result.returncode != 0 and command_available(options.magick):
-        if progress is not None:
-            progress("Direct FFmpeg sheet failed; trying FFmpeg thumbnails plus ImageMagick")
-        fallback_result, fallback_commands = generate_video_sheet_with_magick_fallback(
-            video,
-            out_file,
-            options.video_scale_width,
-            options.video_tile,
-            timestamps,
-            options,
-            progress,
-        )
-        command = {
-            "direct_ffmpeg": [options.ffmpeg, *args],
-            "fallback": fallback_commands,
-            "step_seconds": step_seconds,
-        }
-        result = subprocess.CompletedProcess(
-            fallback_result.args,
-            fallback_result.returncode,
-            "\n".join(part for part in (result.stdout, fallback_result.stdout) if part),
-            "\n".join(part for part in (result.stderr, fallback_result.stderr) if part),
-        )
+        progress("Generating sheet with FFmpeg thumbnails plus ImageMagick")
+    result, commands = generate_video_sheet_with_magick(
+        video,
+        out_files,
+        options.video_scale_width,
+        page_tile,
+        page_capacity,
+        timestamps,
+        options,
+        progress,
+    )
+    command: object = video_sheet_command_record(
+        commands,
+        out_files,
+        columns,
+        rows,
+        pages,
+        step_seconds,
+        requested_thumbnail_count,
+        len(timestamps),
+        options.minimum_step_seconds,
+    )
 
     if progress is not None:
         if result.returncode == 0:
@@ -1263,12 +1785,17 @@ def generate_video_montage(conn: sqlite3.Connection, scan_id: str, source_file_i
         duration_seconds,
         progress=lambda message: print(f"  {message}", flush=True),
     )
+    artifact_path: Path | str = out_file
+    if isinstance(command, dict):
+        output_files = command.get("output_files")
+        if isinstance(output_files, list):
+            artifact_path = output_files[0] if len(output_files) == 1 else video_sheet_artifact_path(out_file, len(output_files))
     insert_generated_artifact(
         conn,
         scan_id,
         source_file_id,
         "video_montage",
-        out_file,
+        artifact_path,
         command,
         result,
     )
@@ -1339,7 +1866,8 @@ def generate_image_montage_page(
         result = subprocess.CompletedProcess([options.magick, *args], 0, "DRY RUN", "")
     else:
         result = run_native(options.magick, args, timeout=options.timeout)
-    conn.execute(
+    db_execute(
+        conn,
         """
         INSERT INTO generated_artifacts
         (scan_id, source_file_id, artifact_type, artifact_path, command, exit_code, stdout, stderr, created_time_utc)
@@ -1425,7 +1953,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--root", type=Path, help="Root folder to scan/process. Required unless --video-file is used.")
     parser.add_argument("--video-file", type=Path, help="Generate one video thumbnail sheet and exit without scanning or writing SQLite metadata.")
     parser.add_argument("--video-output", "--thumbnail-sheet", dest="video_output", type=Path, help="Output JPG path for --video-file. Default: <video-file>.jpg, or <output-dir>/<video-name>.jpg when --output-dir is set.")
-    parser.add_argument("--db", type=Path, help="SQLite database path. Default: <root>/archive_inventory.sqlite")
+    parser.add_argument("--db", type=Path, help="SQLite fallback database path. Default: <root>/archive_inventory.sqlite")
+    parser.add_argument("--env-file", type=Path, help="Path to a .env file with MariaDB settings. Default: first .env found in current folder, root, or script folder.")
+    parser.add_argument("--database-backend", choices=("auto", "sqlite", "mariadb"), default="auto", help="Metadata database backend. Default: auto uses MariaDB when .env is usable, otherwise SQLite.")
     parser.add_argument("--output-dir", type=Path, help="Generated output folder. Default: <root>/Montages")
     parser.add_argument("--scan-only", action="store_true", help="Record SQLite metadata only; do not generate montages.")
     parser.add_argument("--montage-only", action="store_true", help="Generate montages only; still records minimal scan rows for artifact linkage.")
@@ -1439,7 +1969,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--per-directory-montage", action=argparse.BooleanOptionalAction, default=True, help="Create image montages per source directory. Default: true.")
     parser.add_argument("--video-fps", default="9999", help="Deprecated; video montages now sample by duration and tile count.")
     parser.add_argument("--video-thumbnail-width", "--video-scale-width", dest="video_scale_width", type=int, default=640, help="Video thumbnail width in horizontal pixels; vertical size is auto (-1). Default: 640.")
-    parser.add_argument("--video-tile", default="15x15", help="Video tile layout. The columns*rows count is the number of sampled thumbnails. Default: 15x15.")
+    parser.add_argument("--video-tile", default="15x15", help="Video tile layout as columns x rows x pages; pages defaults to 1. Accepts 15x15, 15x15x2, or 15*15*2. Default: 15x15.")
+    parser.add_argument("--minimum-step-seconds", "--min-step-seconds", "--video-min-step", dest="minimum_step_seconds", type=non_negative_float_arg, default=0.0, help="Minimum seconds between sampled video frames. If duration/(columns*rows*pages) is smaller, fewer frames are sampled at this interval. Default: 0.")
     parser.add_argument("--archive-format", "--archive-type", dest="archive_format", type=archive_format_arg, default=None, metavar="FORMAT", help="Archive videos with 7z using tar, tar.gz, tar.xz, or tar.bz2. When used with --root, each scanned video gets its own archive. When used with --video-file, that video is archived.")
     parser.add_argument("--archive-output", type=Path, help="Output archive path for --video-file with --archive-format. Default: <video-file>.<format>, or <output-dir>/<video-name>.<format> when --output-dir is set.")
     parser.add_argument("--delete-source-after-archive", "--archive-delete-source", "--delete-source", dest="delete_source_after_archive", action="store_true", help="Delete a source video only after its 7z archive succeeds.")
@@ -1476,6 +2007,7 @@ def options_from_args(args: argparse.Namespace, root: Path, db: Path, output_dir
         video_fps=args.video_fps,
         video_scale_width=args.video_scale_width,
         video_tile=args.video_tile,
+        minimum_step_seconds=args.minimum_step_seconds,
         image_tile=args.image_tile,
         image_geometry=args.image_geometry,
         image_page_size=args.image_page_size,
@@ -1545,7 +2077,13 @@ def process_single_video_file(args: argparse.Namespace) -> int:
                 print(result.stderr.strip(), file=sys.stderr)
             return result.returncode or 1
 
-        print(f"Thumbnail sheet: {out_file}")
+        output_files = command.get("output_files") if isinstance(command, dict) else None
+        if isinstance(output_files, list) and len(output_files) > 1:
+            print("Thumbnail sheets:")
+            for output_file in output_files:
+                print(f"  {output_file}")
+        else:
+            print(f"Thumbnail sheet: {out_file}")
 
     if args.archive_format is not None:
         archive_file = output_path_for_single_video_archive(args, video)
@@ -1608,11 +2146,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     started = utc_now_iso()
     image_montages = ImageMontageState()
     count = 0
+    metadata_db_description = f"SQLite {db}"
 
-    with closing(sqlite3.connect(native_path(db))) as conn:
-        conn.execute("PRAGMA foreign_keys=ON")
-        init_db(conn)
-        conn.execute(
+    with closing(open_metadata_database(root, db, args.env_file, args.database_backend)) as conn:
+        metadata_db_description = getattr(conn, "description", metadata_db_description)
+        if db_backend(conn) == "sqlite":
+            db_execute(conn, "PRAGMA foreign_keys=ON")
+        init_database(conn)
+        db_execute(
+            conn,
             """
             INSERT INTO scans
             (id, scan_started_utc, root_path, scanner_version, hostname, username, platform,
@@ -1633,7 +2175,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 int(command_available(options.magick)),
             ),
         )
-        conn.commit()
+        db_commit(conn)
 
         for path in iter_paths(root, options.recursive):
             if not should_include(path, options):
@@ -1650,41 +2192,41 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     insert_media_metadata(conn, file_id, path, options)
                 if ext in VIDEO_EXTENSIONS:
                     if not options.no_video_montage and not options.scan_only:
-                        conn.commit()
+                        db_commit(conn)
                         print(f"Video montage: {path}", flush=True)
                         generate_video_montage(conn, scan_id, file_id, path, root, options)
-                        conn.commit()
+                        db_commit(conn)
                     if options.archive_format is not None and not options.scan_only:
-                        conn.commit()
+                        db_commit(conn)
                         print(f"Video archive: {path}", flush=True)
                         generate_video_archive(conn, scan_id, file_id, path, root, options)
-                        conn.commit()
+                        db_commit(conn)
                 elif ext in IMAGE_EXTENSIONS and not path.name.lower().startswith("montage-"):
                     page = image_montages.add(path, root, options)
                     if page is not None:
                         source_dir, page_num, page_files = page
-                        conn.commit()
+                        db_commit(conn)
                         print(f"Image montage page {page_num}: {source_dir}", flush=True)
                         generate_image_montage_page(conn, scan_id, root, source_dir, page_files, page_num, options)
-                        conn.commit()
+                        db_commit(conn)
             if count % 100 == 0:
-                conn.commit()
+                db_commit(conn)
                 print(f"Recorded {count} paths...", flush=True)
 
-        conn.commit()
+        db_commit(conn)
 
         print(f"Image montage source files: {image_montages.source_count}", flush=True)
         for source_dir, page_num, page_files in image_montages.flush_remaining():
-            conn.commit()
+            db_commit(conn)
             print(f"Image montage page {page_num}: {source_dir}", flush=True)
             generate_image_montage_page(conn, scan_id, root, source_dir, page_files, page_num, options)
-            conn.commit()
+            db_commit(conn)
 
-        conn.execute("UPDATE scans SET scan_finished_utc=? WHERE id=?", (utc_now_iso(), scan_id))
-        conn.commit()
+        db_execute(conn, "UPDATE scans SET scan_finished_utc=? WHERE id=?", (utc_now_iso(), scan_id))
+        db_commit(conn)
 
     print(f"Done. Recorded {count} paths.")
-    print(f"SQLite DB: {db}")
+    print(f"Metadata DB: {metadata_db_description}")
     print(f"Montages: {output_dir}")
     return 0
 

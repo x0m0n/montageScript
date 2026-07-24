@@ -53,6 +53,7 @@ class ArchiveMontageUnitTests(unittest.TestCase):
             video_fps="1",
             video_scale_width=200,
             video_tile="5x5",
+            minimum_step_seconds=0.0,
             image_tile="15x15",
             image_geometry="300x300>",
             image_page_size=225,
@@ -146,6 +147,17 @@ class ArchiveMontageUnitTests(unittest.TestCase):
         self.assertEqual(timestamps, [0.0, 1.666667, 3.333334, 5.000001, 6.666668, 8.333335])
         self.assertEqual(am.format_ffmpeg_timestamp(timestamps[1]), "00:00:01.666667")
 
+    def test_parse_video_tile_accepts_optional_pages_and_star_separator(self):
+        self.assertEqual(am.parse_video_tile_dimensions("3x2"), (3, 2, 1))
+        self.assertEqual(am.parse_video_tile_dimensions("3x2x4"), (3, 2, 4))
+        self.assertEqual(am.parse_video_tile_dimensions("3*2*4"), (3, 2, 4))
+
+    def test_video_montage_timestamps_respect_minimum_step(self):
+        timestamps, step = am.video_montage_timestamps(10.0, 6, minimum_step_seconds=3.0)
+
+        self.assertEqual(step, 3.0)
+        self.assertEqual(timestamps, [0.0, 3.0, 6.0, 9.0])
+
     def test_7z_archive_args_use_filename_inputs_and_expected_formats(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -171,12 +183,40 @@ class ArchiveMontageUnitTests(unittest.TestCase):
             self.assertFalse(am.should_include(options.db, options))
             self.assertFalse(am.should_include(root / "archive_inventory.sqlite-wal", options))
             self.assertFalse(am.should_include(options.output_dir / "generated.jpg", options))
+            self.assertFalse(am.should_include(root / ".env", options))
             self.assertFalse(am.should_include(root / "Thumbs.db", options))
             self.assertFalse(am.should_include(root / "package.zip", options))
             self.assertTrue(am.should_include(root / "keep.mp4", options))
             options.include_exts = {".mp4"}
             self.assertTrue(am.should_include(root / "keep.mp4", options))
             self.assertFalse(am.should_include(root / "notes.txt", options))
+
+    def test_mariadb_config_from_env_reads_server_parameters(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env_file = root / ".env"
+            env_file.write_text(
+                "\n".join([
+                    "MONTAGE_DB_BACKEND=mariadb",
+                    "MARIADB_HOST=db.local",
+                    "MARIADB_PORT=3307",
+                    "MARIADB_USER=montage",
+                    "MARIADB_PASSWORD='secret'",
+                    "MARIADB_DATABASE=archive",
+                ]),
+                encoding="utf-8",
+            )
+
+            config, found_path, reason = am.mariadb_config_from_env(root, env_file)
+
+            self.assertEqual(found_path, env_file.resolve())
+            self.assertEqual(reason, "")
+            self.assertIsNotNone(config)
+            self.assertEqual(config.host, "db.local")
+            self.assertEqual(config.port, 3307)
+            self.assertEqual(config.user, "montage")
+            self.assertEqual(config.password, "secret")
+            self.assertEqual(config.database, "archive")
 
     def test_init_db_creates_expected_tables(self):
         with closing(sqlite3.connect(":memory:")) as conn:
@@ -266,15 +306,18 @@ class ArchiveMontageUnitTests(unittest.TestCase):
             self.assertEqual(row[3], 0)
             self.assertEqual(row[4], "DRY RUN")
             command = json.loads(row[2])
-            self.assertEqual(command.count("-ss"), 25)
-            self.assertIn("-filter_complex", command)
-            filter_complex = command[command.index("-filter_complex") + 1]
-            self.assertIn("scale=200:-1", filter_complex)
-            self.assertIn("concat=n=25", filter_complex)
-            self.assertIn("tile=5x5", filter_complex)
-            self.assertIn("-y", command)
-            self.assertNotIn("-n", command)
-            self.assertIn("-frames:v", command)
+            self.assertEqual(command["method"], "ffmpeg-thumbnails-magick-montage")
+            self.assertEqual(command["video_tile"], "5x5x1")
+            self.assertEqual(command["requested_frames"], 25)
+            self.assertEqual(command["actual_frames"], 25)
+            self.assertEqual(len(command["commands"]), 26)
+            self.assertEqual(sum(1 for item in command["commands"] if item[0] == "ffmpeg"), 25)
+            self.assertEqual(command["commands"][-1][0], "magick")
+            self.assertIn("-tile", command["commands"][-1])
+            self.assertIn("5x5", command["commands"][-1])
+            self.assertIn("-y", command["commands"][0])
+            self.assertNotIn("-n", command["commands"][0])
+            self.assertIn("-frames:v", command["commands"][0])
 
     def test_main_direct_video_file_generates_sheet_without_scan_db(self):
         with tempfile.TemporaryDirectory() as td:

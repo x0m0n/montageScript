@@ -29,7 +29,8 @@ sudo apt update
 sudo apt install python3 ffmpeg imagemagick p7zip-full
 ```
 
-No Python packages are required beyond the standard library.
+No Python packages are required beyond the standard library for SQLite mode.
+MariaDB mode requires one supported Python connector: `mariadb`, `mysql-connector-python`, or `PyMySQL`.
 
 ## Basic usage
 
@@ -51,6 +52,37 @@ Default outputs:
 <root>/archive_inventory.sqlite
 <root>/Montages/
 ```
+
+## Metadata database
+
+SQLite remains the default. If a usable `.env` file is found, the script can store metadata in MariaDB instead; if the `.env` file is missing, incomplete, the connector is unavailable, or the server connection fails, it falls back to SQLite.
+
+The script looks for `.env` in the current folder, the scan root, then the script folder. Use `--env-file` to choose one explicitly, or `--database-backend sqlite` to force SQLite.
+
+Accepted MariaDB settings:
+
+```text
+MONTAGE_DB_BACKEND=mariadb
+MARIADB_HOST=127.0.0.1
+MARIADB_PORT=3306
+MARIADB_USER=montage
+MARIADB_PASSWORD=change-me
+MARIADB_DATABASE=montage_archive
+```
+
+The generic `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, and `DB_DATABASE`/`DB_NAME` names are also accepted. Local `.env` files are ignored by git; use `.env.example` as the template.
+
+### Migrate SQLite to MariaDB
+
+Use `migrate_sqlite_2_mariadb.py` to copy an existing SQLite inventory into MariaDB:
+
+```bash
+python migrate_sqlite_2_mariadb.py "/path/to/archive_inventory.sqlite"
+```
+
+The migration script does not fall back to SQLite. It exits with an error if `.env` is missing, incomplete, no supported MariaDB connector is installed, or the MariaDB connection cannot be established.
+
+The migration checks for existing destination rows, inserts or updates data, verifies the migrated rows against the SQLite source, and then renames the source SQLite file with a `safe-to-delete` marker. Add `--keep-source` to skip the rename.
 
 ## Useful modes
 
@@ -98,9 +130,10 @@ python archive_montage.py \
 Default video sampling:
 
 ```text
-15x15 tile = 225 thumbnails
+15x15 tile = 225 thumbnails on 1 sheet
+15x15x2 tile = up to 450 thumbnails across 2 sheets
 thumbnail width 640 pixels, height auto (-1)
-sample step = video duration / 225, rounded to microseconds
+sample step = video duration / (columns x rows x pages), rounded to microseconds
 ```
 
 Example custom settings:
@@ -109,8 +142,13 @@ Example custom settings:
 python archive_montage.py \
   --root "/path/to/archive" \
   --video-thumbnail-width 400 \
-  --video-tile 10x10
+  --video-tile 10x10x2 \
+  --minimum-step-seconds 5
 ```
+
+Video sheets are assembled with ImageMagick `magick montage`. `ffmpeg` is still used to extract each sampled frame.
+
+When the computed step is smaller than `--minimum-step-seconds`, the script samples fewer frames at the minimum interval instead of overfilling the sheet with near-duplicate frames.
 
 Generate one video thumbnail sheet without scanning or writing SQLite metadata:
 

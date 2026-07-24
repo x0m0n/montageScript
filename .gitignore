@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+
+archive_inventory.sqlite
+archive_inventory.sqlite-*
+file_properties.sqlite
+file_properties.sqlite-*
+testdb.sqlite
+testdb.sqlite-*
+*.db.safe-to-delete-*
+*.sqlite.safe-to-delete-*
+*.sqlite3.safe-to-delete-*
+
+__pycache__/
+*.py[cod]
