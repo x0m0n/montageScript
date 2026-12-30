@@ -233,6 +233,16 @@ def command_available(name: str) -> bool:
     return shutil.which(name) is not None
 
 
+class MissingDependencyError(RuntimeError):
+    """A required native tool is missing; report only to the console."""
+
+
+def require_commands(*commands: str) -> None:
+    missing = [command for command in dict.fromkeys(commands) if not command_available(command)]
+    if missing:
+        raise MissingDependencyError("Required dependencies not found: " + ", ".join(missing))
+
+
 class MariaDbConnection:
     """Small DB-API adapter that lets the scanner use qmark placeholders."""
 
@@ -285,6 +295,19 @@ def db_execute(conn, sql: str, params: Optional[Sequence[object]] = None):
 
 def db_commit(conn) -> None:
     conn.commit()
+
+
+def cleanup_scan(conn, scan_id: str) -> None:
+    """Remove this run's rows, including rows committed before a dependency failed."""
+    db_execute(conn, "DELETE FROM generated_artifacts WHERE scan_id=?", (scan_id,))
+    db_execute(
+        conn,
+        "DELETE FROM media_metadata WHERE file_id IN (SELECT id FROM files WHERE scan_id=?)",
+        (scan_id,),
+    )
+    db_execute(conn, "DELETE FROM files WHERE scan_id=?", (scan_id,))
+    db_execute(conn, "DELETE FROM scans WHERE id=?", (scan_id,))
+    db_commit(conn)
 
 
 def db_last_insert_id(conn, cursor) -> int:
@@ -898,6 +921,26 @@ class Options:
     dry_run: bool
 
 
+def check_file_dependencies(path: Path, options: Options) -> None:
+    """Check only tools needed by the enabled operations for this file."""
+    commands: list[str] = []
+    ext = path.suffix.lower()
+    if ext in VIDEO_EXTENSIONS:
+        if not options.montage_only and not options.no_ffprobe:
+            commands.append(options.ffprobe)
+        if not options.scan_only:
+            if not options.no_video_montage:
+                commands.extend((options.ffmpeg, options.ffprobe, options.magick))
+            if options.archive_format is not None:
+                commands.append(options.seven_zip)
+    elif ext in IMAGE_EXTENSIONS:
+        if not options.montage_only and not options.no_magick_identify:
+            commands.append(options.magick)
+        if not options.scan_only and not options.no_image_montage and not path.name.lower().startswith("montage-"):
+            commands.append(options.magick)
+    require_commands(*commands)
+
+
 def is_relative_to(path: Path, parent: Path) -> bool:
     path_value = comparable_path_text(path)
     parent_value = comparable_path_text(parent)
@@ -915,7 +958,10 @@ def should_include(path: Path, options: Options) -> bool:
             comparable_path_text(options.db.with_name(options.db.name + suffix))
             for suffix in ("-wal", "-shm", "-journal")
         }
-        if resolved == db_resolved or resolved in db_sidecars or is_relative_to(path, options.output_dir):
+        output_paths = (options.output_dir / "archive", options.output_dir / "montages")
+        if comparable_path_text(options.output_dir) != comparable_path_text(options.root):
+            output_paths += (options.output_dir,)
+        if resolved == db_resolved or resolved in db_sidecars or any(is_relative_to(path, output) for output in output_paths):
             return False
     except OSError:
         pass
@@ -1100,9 +1146,11 @@ def insert_media_metadata(conn, file_id: int, path: Path, options: Options) -> N
     ext = path.suffix.lower()
     probe = None
     identify = None
-    if ext in VIDEO_EXTENSIONS and not options.no_ffprobe and command_available(options.ffprobe):
+    if ext in VIDEO_EXTENSIONS and not options.no_ffprobe:
+        require_commands(options.ffprobe)
         probe = ffprobe_json(path, options.ffprobe, options.timeout)
-    if ext in IMAGE_EXTENSIONS and not options.no_magick_identify and command_available(options.magick):
+    if ext in IMAGE_EXTENSIONS and not options.no_magick_identify:
+        require_commands(options.magick)
         identify = magick_identify_json(path, options.magick, options.timeout)
 
     if probe is None and identify is None:
@@ -1136,9 +1184,9 @@ def insert_media_metadata(conn, file_id: int, path: Path, options: Options) -> N
 
 
 def artifact_dir_for(source_dir: Path, root: Path, output_dir: Path) -> Path:
-    rel = safe_relative(source_dir, root)
+    rel = safe_relative(safe_resolve_path(source_dir), safe_resolve_path(root))
     safe_rel = Path(rel) if rel not in (".", "") else Path("root")
-    return output_dir / safe_rel / "montages"
+    return output_dir / "montages" / safe_rel
 
 
 def parse_tile_dimensions(tile: str) -> tuple[int, int]:
@@ -1544,9 +1592,9 @@ def archive_suffix_for_format(archive_format: str) -> str:
 
 
 def archive_dir_for(source_dir: Path, root: Path, output_dir: Path) -> Path:
-    rel = safe_relative(source_dir, root)
+    rel = safe_relative(safe_resolve_path(source_dir), safe_resolve_path(root))
     safe_rel = Path(rel) if rel not in (".", "") else Path("root")
-    return output_dir / safe_rel / "archives"
+    return output_dir / "archive" / safe_rel
 
 
 def archive_path_for_video(video: Path, root: Path, output_dir: Path, archive_format: str) -> Path:
@@ -1796,8 +1844,7 @@ def generate_video_thumbnail_sheet(
 def generate_video_montage(conn: sqlite3.Connection, scan_id: str, source_file_id: int, video: Path, root: Path, options: Options) -> None:
     if options.no_video_montage or options.scan_only:
         return
-    if not command_available(options.ffmpeg):
-        return
+    require_commands(options.ffmpeg, options.ffprobe, options.magick)
     out_dir = artifact_dir_for(video.parent, root, options.output_dir)
     out_file = out_dir / f"{video.name}.jpg"
     duration_seconds = video_duration_seconds(conn, source_file_id, video, options)
@@ -1827,6 +1874,7 @@ def generate_video_montage(conn: sqlite3.Connection, scan_id: str, source_file_i
 def generate_video_archive(conn: sqlite3.Connection, scan_id: str, source_file_id: int, video: Path, root: Path, options: Options) -> None:
     if options.archive_format is None or options.scan_only:
         return
+    require_commands(options.seven_zip)
     out_file = archive_path_for_video(video, root, options.output_dir, options.archive_format)
     result, command = archive_video_file_with_7z(
         video,
@@ -1868,8 +1916,9 @@ def generate_image_montage_page(
 ) -> None:
     if options.no_image_montage or options.scan_only:
         return
-    if not page_files or not command_available(options.magick):
+    if not page_files:
         return
+    require_commands(options.magick)
     out_dir = artifact_dir_for(source_dir, root, options.output_dir)
     ensure_dir(out_dir)
     out_file = out_dir / f"montage-{page_num:03d}.jpg"
@@ -1979,7 +2028,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--db", type=Path, help="SQLite fallback database path. Default: <root>/archive_inventory.sqlite")
     parser.add_argument("--env-file", type=Path, help="Path to a .env file with MariaDB settings. Default: first .env found in current folder, root, or script folder.")
     parser.add_argument("--database-backend", choices=("auto", "sqlite", "mariadb"), default="auto", help="Metadata database backend. Default: auto uses MariaDB when .env is usable, otherwise SQLite.")
-    parser.add_argument("--output-dir", type=Path, help="Generated output folder. Default: <root>/Montages")
+    parser.add_argument("--output-dir", type=Path, help="Base folder for archive/ and montages/ output trees. Default: <root>")
     parser.add_argument("--scan-only", action="store_true", help="Record SQLite metadata only; do not generate montages.")
     parser.add_argument("--montage-only", action="store_true", help="Generate montages only; still records minimal scan rows for artifact linkage.")
     parser.add_argument("--no-hash", action="store_true", help="Skip SHA256 hashing.")
@@ -2083,6 +2132,15 @@ def process_single_video_file(args: argparse.Namespace) -> int:
         print("Nothing to do: --no-video-montage requires --archive-format in --video-file mode.", file=sys.stderr)
         return 2
 
+    try:
+        if not args.no_video_montage:
+            require_commands(options.ffmpeg, options.ffprobe, options.magick)
+        if args.archive_format is not None:
+            require_commands(options.seven_zip)
+    except MissingDependencyError as exc:
+        print(f"Error: {exc}", file=sys.stderr, flush=True)
+        return 1
+
     if not args.no_video_montage:
         out_file = output_path_for_single_video(args, video)
         result, command = generate_video_thumbnail_sheet(
@@ -2159,7 +2217,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
 
     db = safe_resolve_path(args.db or (root / "archive_inventory.sqlite"))
-    output_dir = safe_resolve_path(args.output_dir or (root / "Montages"))
+    output_dir = safe_resolve_path(args.output_dir or root)
     ensure_dir(db.parent)
     ensure_dir(output_dir)
 
@@ -2200,57 +2258,66 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         db_commit(conn)
 
-        for path in iter_paths(root, options.recursive):
-            if not should_include(path, options):
-                continue
-            if not path_exists(path) and not path_is_symlink(path):
-                continue
-            file_id = insert_file_record(conn, scan_id, root, path, options)
-            if file_id == 0:
-                continue
-            count += 1
-            if path_is_file(path):
-                ext = path.suffix.lower()
-                if not options.montage_only:
-                    insert_media_metadata(conn, file_id, path, options)
-                if ext in VIDEO_EXTENSIONS:
-                    if not options.no_video_montage and not options.scan_only:
-                        db_commit(conn)
-                        print(f"Video montage: {path}", flush=True)
-                        generate_video_montage(conn, scan_id, file_id, path, root, options)
-                        db_commit(conn)
-                    if options.archive_format is not None and not options.scan_only:
-                        db_commit(conn)
-                        print(f"Video archive: {path}", flush=True)
-                        generate_video_archive(conn, scan_id, file_id, path, root, options)
-                        db_commit(conn)
-                elif ext in IMAGE_EXTENSIONS and not path.name.lower().startswith("montage-"):
-                    page = image_montages.add(path, root, options)
-                    if page is not None:
-                        source_dir, page_num, page_files = page
-                        db_commit(conn)
-                        print(f"Image montage page {page_num}: {source_dir}", flush=True)
-                        generate_image_montage_page(conn, scan_id, root, source_dir, page_files, page_num, options)
-                        db_commit(conn)
-            if count % 100 == 0:
+        try:
+            for path in iter_paths(root, options.recursive):
+                if not should_include(path, options):
+                    continue
+                if not path_exists(path) and not path_is_symlink(path):
+                    continue
+                if path_is_file(path):
+                    check_file_dependencies(path, options)
+                file_id = insert_file_record(conn, scan_id, root, path, options)
+                if file_id == 0:
+                    continue
+                count += 1
+                if path_is_file(path):
+                    ext = path.suffix.lower()
+                    if not options.montage_only:
+                        insert_media_metadata(conn, file_id, path, options)
+                    if ext in VIDEO_EXTENSIONS:
+                        if not options.no_video_montage and not options.scan_only:
+                            db_commit(conn)
+                            print(f"Video montage: {path}", flush=True)
+                            generate_video_montage(conn, scan_id, file_id, path, root, options)
+                            db_commit(conn)
+                        if options.archive_format is not None and not options.scan_only:
+                            db_commit(conn)
+                            print(f"Video archive: {path}", flush=True)
+                            generate_video_archive(conn, scan_id, file_id, path, root, options)
+                            db_commit(conn)
+                    elif ext in IMAGE_EXTENSIONS and not path.name.lower().startswith("montage-"):
+                        page = image_montages.add(path, root, options)
+                        if page is not None:
+                            source_dir, page_num, page_files = page
+                            db_commit(conn)
+                            print(f"Image montage page {page_num}: {source_dir}", flush=True)
+                            generate_image_montage_page(conn, scan_id, root, source_dir, page_files, page_num, options)
+                            db_commit(conn)
+                if count % 100 == 0:
+                    db_commit(conn)
+                    print(f"Recorded {count} paths...", flush=True)
+
+            db_commit(conn)
+
+            print(f"Image montage source files: {image_montages.source_count}", flush=True)
+            for source_dir, page_num, page_files in image_montages.flush_remaining():
                 db_commit(conn)
-                print(f"Recorded {count} paths...", flush=True)
+                print(f"Image montage page {page_num}: {source_dir}", flush=True)
+                generate_image_montage_page(conn, scan_id, root, source_dir, page_files, page_num, options)
+                db_commit(conn)
 
-        db_commit(conn)
-
-        print(f"Image montage source files: {image_montages.source_count}", flush=True)
-        for source_dir, page_num, page_files in image_montages.flush_remaining():
+            db_execute(conn, "UPDATE scans SET scan_finished_utc=? WHERE id=?", (utc_now_iso(), scan_id))
             db_commit(conn)
-            print(f"Image montage page {page_num}: {source_dir}", flush=True)
-            generate_image_montage_page(conn, scan_id, root, source_dir, page_files, page_num, options)
-            db_commit(conn)
-
-        db_execute(conn, "UPDATE scans SET scan_finished_utc=? WHERE id=?", (utc_now_iso(), scan_id))
-        db_commit(conn)
+        except MissingDependencyError as exc:
+            cleanup_scan(conn, scan_id)
+            print(f"Error: {exc}. Aborted scan database entries removed.", file=sys.stderr, flush=True)
+            return 1
 
     print(f"Done. Recorded {count} paths.")
     print(f"Metadata DB: {metadata_db_description}")
-    print(f"Montages: {output_dir}")
+    print(f"Montages: {output_dir / 'montages'}")
+    if options.archive_format is not None:
+        print(f"Archives: {output_dir / 'archive'}")
     return 0
 
 

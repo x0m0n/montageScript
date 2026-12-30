@@ -386,7 +386,8 @@ class ArchiveMontageUnitTests(unittest.TestCase):
             self.assertNotIn("-n", command["commands"][0])
             self.assertIn("-frames:v", command["commands"][0])
 
-    def test_main_direct_video_file_generates_sheet_without_scan_db(self):
+    @patch.object(am, "command_available", return_value=True)
+    def test_main_direct_video_file_generates_sheet_without_scan_db(self, _available):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             video = root / "single.mp4"
@@ -453,9 +454,11 @@ class ArchiveMontageUnitTests(unittest.TestCase):
             self.assertEqual(calls[0][2], root.resolve())
             self.assertEqual(calls[0][3], 12)
             self.assertEqual(calls[1][1][2], "-tgzip")
-            self.assertEqual(calls[1][1][3], am.native_path(root / "single.mp4.tar.gz"))
+            self.assertEqual(am.comparable_path_text(calls[1][1][3]),
+                             am.comparable_path_text(root / "single.mp4.tar.gz"))
 
-    def test_main_generates_video_montages_during_single_scan_pass(self):
+    @patch.object(am, "command_available", return_value=True)
+    def test_main_generates_video_montages_during_single_scan_pass(self, _available):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             first = root / "first.mp4"
@@ -490,7 +493,8 @@ class ArchiveMontageUnitTests(unittest.TestCase):
                 ("second.mp4", ["first.mp4", "second.mp4"]),
             ])
 
-    def test_main_archives_videos_during_scan_when_archive_format_is_set(self):
+    @patch.object(am, "command_available", return_value=True)
+    def test_main_archives_videos_during_scan_when_archive_format_is_set(self, _available):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             video = root / "scan.mp4"
@@ -520,14 +524,15 @@ class ArchiveMontageUnitTests(unittest.TestCase):
                 ).fetchone()
 
             self.assertEqual(row[0], "video_archive")
-            self.assertIn(os.path.join("Montages", "root", "archives", "scan.mp4.tar"), row[1])
+            self.assertIn(os.path.join("Montages", "archive", "root", "scan.mp4.tar"), row[1])
             self.assertEqual(row[3], 0)
             self.assertEqual(row[4], "DRY RUN")
             command = json.loads(row[2])
             self.assertEqual(len(command["steps"]), 1)
             self.assertIn("-ttar", command["steps"][0]["command"])
 
-    def test_main_generates_image_pages_during_single_scan_pass(self):
+    @patch.object(am, "command_available", return_value=True)
+    def test_main_generates_image_pages_during_single_scan_pass(self, _available):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             first = root / "first.jpg"
